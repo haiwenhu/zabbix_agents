@@ -1,0 +1,232 @@
+已完成分析，共参考 22 篇资料
+你的问题本质是：DELETE/UPDATE CLOB 后，Oracle 只把块标记为空闲，不会自动把空间还给文件系统；LOB 段的高水位线 HWM 降不下来，所以文件系统仍显示 40T。
+要真正释放给文件系统，必须按这条链路处理：
+清理无效 LOB 数据 → 收缩 LOB 段/表段 → 释放表空间空闲空间 → 收缩数据文件 → 归还文件系统。
+下面给你一个可落地的生产方案。
+一、先诊断：确认 37T 到底在哪里
+先不要直接 MOVE 或 SHRINK，先把占用空间最大的对象找出来。
+sql
+
+编辑
+
+
+
+-- 1. 看表空间级占用
+SELECT tablespace_name,
+       ROUND(SUM(bytes)/1024/1024/1024, 2) size_gb
+FROM   dba_segments
+GROUP BY tablespace_name
+ORDER BY size_gb DESC;
+
+-- 2. 看 LOB 段占用
+SELECT owner,
+       table_name,
+       column_name,
+       segment_name,
+       tablespace_name,
+       ROUND(bytes/1024/1024/1024, 2) size_gb,
+       securefile
+FROM   dba_lobs l
+JOIN   dba_segments s
+ON     l.segment_name = s.segment_name
+ORDER BY bytes DESC;
+
+-- 3. 看数据文件是否还能 RESIZE
+SELECT ddf.file_id,
+       ddf.file_name,
+       ROUND(ddf.bytes/1024/1024/1024, 2) current_size_gb,
+       ROUND(NVL(hwm.hwm_gb, 0), 2) hwm_gb,
+       ROUND((ddf.bytes/1024/1024/1024) - NVL(hwm.hwm_gb, 0), 2) can_resize_gb
+FROM   dba_data_files ddf
+LEFT JOIN (
+    SELECT file_id,
+           ROUND(MAX(block_id + blocks) * 
+                 (SELECT value FROM v$parameter WHERE name='db_block_size')
+                 /1024/1024/1024, 2) hwm_gb
+    FROM   dba_extents
+    GROUP BY file_id
+) hwm ON ddf.file_id = hwm.file_id
+ORDER BY can_resize_gb DESC;
+重点关注：
+哪些 LOBSEGMENT 占了最多空间；
+LOB 是 SecureFile 还是 BasicFile；
+表是否分区；
+数据文件末尾是否有连续空闲空间；
+表空间是否 ASSM。
+sql
+
+编辑
+
+
+
+SELECT tablespace_name,
+       segment_space_management,
+       extent_management
+FROM   dba_tablespaces;
+二、优先清理：先删无效 CLOB，再收缩
+如果还有大量过期、无效 CLOB，先分批删除，避免长事务撑爆 UNDO。
+sql
+
+编辑
+
+
+
+DELETE FROM schema.table_name
+WHERE  条件;
+
+COMMIT;
+删除后，CLOB 空间仍然不会自动释放，必须继续做 LOB 段收缩。
+三、首选方案：LOB 段 SHRINK
+如果表空间是 ASSM，且 LOB 可以在线收缩，优先用这个方案。
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name ENABLE ROW MOVEMENT;
+
+ALTER TABLE schema.table_name
+MODIFY LOB (clob_column) (SHRINK SPACE);
+
+-- 如果希望同时收缩表段、索引段和 LOB 段
+ALTER TABLE schema.table_name SHRINK SPACE CASCADE;
+
+ALTER TABLE schema.table_name DISABLE ROW MOVEMENT;
+注意几点：
+仅 ALTER TABLE ... SHRINK SPACE 不一定能收缩 LOB 段，必须显式处理 LOB：
+MODIFY LOB (column) (SHRINK SPACE) 或 SHRINK SPACE CASCADE。
+如果是 分区表，不能简单对整表 SHRINK，需要按分区处理：
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name MODIFY PARTITION part_name
+LOB (clob_column) (SHRINK SPACE);
+如果业务繁忙，可以先做 COMPACT，再在低峰期降 HWM：
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name
+MODIFY LOB (clob_column) (SHRINK SPACE COMPACT);
+
+-- 低峰期再执行
+ALTER TABLE schema.table_name
+MODIFY LOB (clob_column) (SHRINK SPACE);
+四、备选方案：ALTER TABLE MOVE LOB
+如果 SHRINK 无法使用，例如表空间不是 ASSM、LOB 结构复杂、或者 SHRINK 效果不理想，可以用 MOVE。
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name MOVE
+LOB (clob_column) STORE AS (TABLESPACE target_ts);
+MOVE 的特点：
+能彻底重组 LOB 段；
+会锁表，影响 DML；
+会导致普通索引失效，需要重建；
+LOB 索引 SYS_IL% 通常只能离线重建；
+需要额外空间，40T 场景下要特别评估磁盘余量。
+如果是分区表：
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name
+MOVE PARTITION part_name
+LOB (clob_column) STORE AS (TABLESPACE target_ts);
+MOVE 后重建索引：
+sql
+
+编辑
+
+
+
+ALTER INDEX schema.index_name REBUILD;
+五、把空间真正还给文件系统
+SHRINK/MOVE 完成后，空间只是回到了 表空间空闲空间，数据文件大小不会自动变小。
+必须再执行：
+sql
+
+编辑
+
+
+
+ALTER DATABASE DATAFILE '/path/to/xxxx.dbf' RESIZE 500G;
+但 RESIZE 有前提：
+只能收缩数据文件 末尾连续空闲空间；
+如果文件中间仍有对象占用，RESIZE 会报 ORA-03297；
+所以建议先按前面 SQL 确认 can_resize_gb。
+如果 RESIZE 失败，可以采用更彻底的方式：
+sql
+
+编辑
+
+
+
+-- 1. 新建一个较小的表空间
+CREATE TABLESPACE new_ts
+DATAFILE '/path/to/new_ts01.dbf' SIZE 50G
+AUTOEXTEND ON NEXT 10G MAXSIZE 2T;
+
+-- 2. 把大表/LOB 移到新表空间
+ALTER TABLE schema.table_name MOVE TABLESPACE new_ts
+LOB (clob_column) STORE AS (TABLESPACE new_ts);
+
+-- 3. 重建索引
+ALTER INDEX schema.index_name REBUILD TABLESPACE new_ts;
+
+-- 4. 确认原表空间已无重要对象后删除
+DROP TABLESPACE old_ts INCLUDING CONTENTS AND DATAFILES;
+DROP TABLESPACE ... INCLUDING CONTENTS AND DATAFILES 会删除数据文件，真正把空间还给文件系统。
+六、推荐实施顺序
+备份：RMAN 全备或至少导出关键表。
+诊断：确认 LOB 段、表空间、数据文件、分区情况。
+清理数据：分批 DELETE 无效 CLOB。
+收缩 LOB 段：优先 MODIFY LOB ... SHRINK SPACE。
+收缩表段和索引：必要时执行 SHRINK SPACE CASCADE。
+检查数据文件 HWM：确认哪些文件可以 RESIZE。
+RESIZE 数据文件：能缩的先缩。
+无法 RESIZE 的文件：通过 MOVE 到新表空间，再删除旧表空间。
+重建索引、收集统计信息：
+sql
+
+编辑
+
+
+
+EXEC DBMS_STATS.GATHER_TABLE_STATS('SCHEMA','TABLE_NAME');
+验证：再次查询 dba_segments、dba_data_files、文件系统使用率。
+七、长期治理建议
+不要频繁对大 CLOB 做 UPDATE/DELETE，改为 归档 + 分区删除。
+对历史数据使用分区表，过期分区直接：
+sql
+
+编辑
+
+
+
+ALTER TABLE schema.table_name DROP PARTITION part_name UPDATE INDEXES;
+如果版本支持，评估使用 SecureFile LOB + 压缩，降低存储占用。
+建立定期空间巡检脚本，监控 LOB 段增长和表空间使用率。
+八、风险点
+40T 规模下，MOVE/SHRINK 可能产生大量 REDO/UNDO，务必确认归档、UNDO 表空间、临时表空间充足。
+不要一次性对所有大表执行 SHRINK/MOVE，按占用空间从大到小分批处理。
+生产环境操作前必须在测试库验证。
+如果数据库是 RAC、Data Guard、ASM 或 Exadata，MOVE/RESIZE 前需要额外评估存储和复制影响。
+如果你愿意，可以把以下信息贴出来，我可以帮你把方案细化到具体 SQL：
+Oracle 版本；
+表空间类型 ASSM/MSSM；
+是否分区表；
+LOB 是 SecureFile 还是 BasicFile；
+占用最大的 5 个 LOB 段；
+相关数据文件当前大小和路径。
